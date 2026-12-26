@@ -24,6 +24,10 @@
 	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>FS Mini Nav uses Bluetooth to stream your current ride (speed, turns, route) to the BikeNav-HUD display.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>FS Mini Nav uses your location to show where you are, plan routes and stream navigation to the BikeNav-HUD display.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>FS Mini Nav uses your location to keep guiding your ride and updating the BikeNav-HUD display even when the screen is locked.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>bluetooth-central</string>
