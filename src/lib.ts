@@ -167,9 +167,33 @@ function dedupePlaces(a: Place[], b: Place[]): Place[] {
   }
   return out;
 }
-function sortByDist(list: Place[], bias: { lat: number; lon: number } | null): Place[] {
-  if (!bias) return list;
-  return list.slice().sort((x, y) => hav(bias.lon, bias.lat, x.lon, x.lat) - hav(bias.lon, bias.lat, y.lon, y.lat));
+function matchScore(p: Place, nq: string): number {
+  if (!nq) return 0;
+  const t = normQ(p.title || ''), s = normQ(p.sub || '');
+  if (t === nq) return 100;
+  if (t.startsWith(nq)) return 88;
+  if (t.split(' ').some((w) => w.startsWith(nq))) return 74;
+  if (t.includes(nq)) return 60;
+  if (s.includes(nq)) return 46;
+  const words = nq.split(' ').filter((w) => w.length > 1);
+  if (words.length && words.every((w) => t.includes(w) || s.includes(w))) return 38;
+  return 0;
+}
+function rankPlaces(list: Place[], q: string, bias: { lat: number; lon: number } | null): Place[] {
+  // Relevance first (how well the name matches the typed query), distance as a
+  // gentle bias only. Nearest-first sorting buried exact-name hits further away.
+  const nq = normQ(q);
+  const rows = list.map((p, i) => ({
+    p, i,
+    score: matchScore(p, nq),
+    dist: bias ? hav(bias.lon, bias.lat, p.lon, p.lat) / 1000 : 0,
+  }));
+  rows.sort((a, b) => {
+    const adj = (r: { score: number; dist: number }) => r.score - Math.min(12, r.dist * 0.25);
+    const d = adj(b) - adj(a);
+    return d !== 0 ? d : a.i - b.i;
+  });
+  return rows.map((r) => r.p);
 }
 
 const searchCache = new Map<string, { t: number; v: Place[] }>();
@@ -214,17 +238,17 @@ export function searchPlacesP(
 
   const nomP = nominatimSearchP(q, bias, signal).catch(() => null);
   const mergedP = Promise.all([photonP, nomP]).then(([ph, nom]) =>
-    sortByDist(dedupePlaces(ph || [], nom || []), bias).slice(0, 8));
+    rankPlaces(dedupePlaces(ph || [], nom || []), q, bias).slice(0, 10));
 
   const fastP = new Promise<Place[] | null>((resolve) => {
     let done = false;
-    const finish = (v: Place[] | null) => { if (!done && v && v.length) { done = true; resolve(sortByDist(v, bias).slice(0, 8)); } };
+    const finish = (v: Place[] | null) => { if (!done && v && v.length) { done = true; resolve(rankPlaces(v, q, bias).slice(0, 10)); } };
     photonP.then((ph) => {
       if (ph && ph.length >= 2) {
         finish(ph);
         nomP.then((nom) => {
           if (!nom?.length) return;
-          const merged = sortByDist(dedupePlaces(ph, nom), bias).slice(0, 8);
+          const merged = rankPlaces(dedupePlaces(ph, nom), q, bias).slice(0, 10);
           searchCache.set(cacheKey, { t: Date.now(), v: merged });
           onEnriched?.(merged);
         }).catch(() => undefined);
@@ -246,7 +270,7 @@ export function searchPlacesP(
       return fetchTimeout(`https://photon.komoot.io/api/?q=${encodeURIComponent(collapsed)}&limit=10&lang=en${biasStr}`, {}, 2500, signal)
         .then((r) => { if (!r.ok) throw new Error(`photon ${r.status}`); return r.json(); })
         .then((j) => {
-          const vv = sortByDist((j.features || []).map(photonNormalise), bias).slice(0, 8);
+          const vv = rankPlaces((j.features || []).map(photonNormalise), q, bias).slice(0, 10);
           if (vv.length) searchCache.set(cacheKey, { t: Date.now(), v: vv });
           return vv;
         })

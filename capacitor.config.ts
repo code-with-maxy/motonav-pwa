@@ -2,7 +2,7 @@ import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
   appId: 'ai.fsminivnav.app',
-  appName: 'FS Mini Nav',
+  appName: 'MotoNav',
   webDir: 'dist',
   plugins: {
     LocalNotifications: {

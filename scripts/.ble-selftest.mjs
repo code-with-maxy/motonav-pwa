@@ -294,7 +294,9 @@ var ROUTE_AHEAD = 5e3;
 var ROUTE_REFRESH = 400;
 var ARRIVE = 25;
 var MAX_ROUTE_POINTS = 300;
-var MAX_ROAD_POINTS = 500;
+var MAX_ROAD_POINTS = 680;
+var ROAD_MAJOR_MARKER = { x: -32767, y: -32767 };
+var ROAD_MINOR_MARKER = { x: -32767, y: -32766 };
 function simplifyRuns(runs, maxPoints, tolerance) {
   let result;
   do {
@@ -302,6 +304,28 @@ function simplifyRuns(runs, maxPoints, tolerance) {
     for (const run of runs) {
       const reduced = simplify(run, tolerance);
       if (reduced.length < 2) continue;
+      for (const point of reduced) {
+        result.push({ x: clampInt16(point.x), y: clampInt16(point.y) });
+      }
+      result.push({ x: BREAK_POINT, y: BREAK_POINT });
+    }
+    tolerance *= 1.5;
+  } while (result.length > maxPoints && tolerance < 300);
+  if (result.length > maxPoints) result.length = maxPoints;
+  return result;
+}
+function simplifyRoadRuns(runs, maxPoints, tolerance) {
+  let result;
+  do {
+    result = [];
+    let prevMajor = false;
+    for (const run of runs) {
+      const reduced = simplify(run.pts, tolerance);
+      if (reduced.length < 2) continue;
+      if (run.major !== prevMajor) {
+        result.push(run.major ? ROAD_MAJOR_MARKER : ROAD_MINOR_MARKER);
+        prevMajor = run.major;
+      }
       for (const point of reduced) {
         result.push({ x: clampInt16(point.x), y: clampInt16(point.y) });
       }
@@ -370,7 +394,19 @@ function turnIcon(type, modifier = "") {
   }
 }
 async function fetchNearbyRoads(center, radius = ROAD_RADIUS) {
-  const classes = "motorway|trunk|primary|secondary|tertiary|unclassified|residential|motorway_link|trunk_link|primary_link|secondary_link";
+  const major = /* @__PURE__ */ new Set([
+    "motorway",
+    "trunk",
+    "primary",
+    "secondary",
+    "tertiary",
+    "motorway_link",
+    "trunk_link",
+    "primary_link",
+    "secondary_link",
+    "tertiary_link"
+  ]);
+  const classes = [...major, "unclassified", "residential", "service", "living_street", "road"].join("|");
   const query = `[out:json][timeout:10];way["highway"~"^(${classes})$"](around:${radius},${center.lat},${center.lon});out geom;`;
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), 12e3) : null;
@@ -387,7 +423,10 @@ async function fetchNearbyRoads(center, radius = ROAD_RADIUS) {
     if (!response.ok) throw new Error(`Road data service returned HTTP ${response.status}.`);
     const data = await response.json();
     if (!Array.isArray(data?.elements)) throw new Error("Road data service returned an invalid response.");
-    return data.elements.filter((element) => Array.isArray(element?.geometry)).map((element) => element.geometry.map((point) => ({ lat: Number(point.lat), lon: Number(point.lon) })).filter((point) => Number.isFinite(point.lat) && Number.isFinite(point.lon))).filter((way) => way.length >= 2);
+    return data.elements.filter((element) => Array.isArray(element?.geometry)).map((element) => {
+      const points = element.geometry.map((point) => ({ lat: Number(point.lat), lon: Number(point.lon) })).filter((point) => Number.isFinite(point.lat) && Number.isFinite(point.lon));
+      return Object.assign(points, { major: major.has(String(element?.tags?.highway || "")) });
+    }).filter((way) => way.length >= 2);
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -670,12 +709,13 @@ var HudEngine = class {
       const ways = await this.fetchRoads(anchor, ROAD_RADIUS);
       const runs = [];
       for (const way of ways) {
-        runs.push(...splitRoadsAtRadius(
+        const major = way.major === true;
+        for (const pts of splitRoadsAtRadius(
           way.map((point) => toLocal(anchor, point)),
           ROAD_RADIUS * 1.5
-        ));
+        )) runs.push({ pts, major });
       }
-      const points = simplifyRuns(runs, MAX_ROAD_POINTS, 3);
+      const points = simplifyRoadRuns(runs, MAX_ROAD_POINTS, 2);
       if (this.link.write(
         UUID.roads,
         chunkPolyline(anchor, points, this.link.payloadSize),

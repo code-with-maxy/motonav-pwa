@@ -1,4 +1,4 @@
-// FS Mini Nav — ESP32 round-TFT display firmware
+// MotoNav — ESP32 round-TFT display firmware
 // ---------------------------------------------------------------
 // Two ways to show navigation on the 240x240 round display:
 //
@@ -29,6 +29,11 @@
 #include <JPEGDEC.h>
 #include <BLE.h>
 #include <math.h>
+#include "hudArrow.h"
+#include "rubik21.h"
+#include "rubik13.h"
+#include "rubik15.h"
+#include "rubik10.h"
 
 TFT_eSPI tft = TFT_eSPI();
 TFT_eSprite hudSprite = TFT_eSprite(&tft);
@@ -58,7 +63,7 @@ static const char *HUD_UUID_NAV     = "e3223119-9445-4e96-a4a1-85358c4046a2";
 
 static const int16_t BREAK_POINT = -32768;
 static const uint8_t NO_ROUTE_ICON = 255;
-static const uint16_t MAX_POLY_POINTS = 512;
+static const uint16_t MAX_POLY_POINTS = 704;
 
 struct HudPose {
   bool valid = false;
@@ -379,16 +384,41 @@ static void setupBle() {
  *  HUD rendering (240x240 round display)
  * ========================================================================= */
 
-static const uint16_t C_BG = 0x0000;     // black map background
-static const uint16_t C_CARD = 0x10A3;   // deep slate card (slightly lighter)
-static const uint16_t C_ROAD = 0x6B6D;   // light grey road lines
-static const uint16_t C_ROUTE = 0xFFC0;  // bright amber route
+static const uint16_t C_BG = 0x08C5;         // deep navy map (#0E1B2D)
+static const uint16_t C_CARD = 0x1968;       // raised badge / surface (#1B2C42)
+static const uint16_t C_PILL = 0x1127;       // subtle speed pill (#15263A)
+static const uint16_t C_ROAD = 0x8D17;       // major road, light blue-grey (#8FA3B8)
+static const uint16_t C_ROAD_MINOR = 0x4B72; // minor street mesh (#4A6E92)
+static const uint16_t C_ROUTE = 0xFE22;      // bold yellow route (#FFC61A)
+static const uint16_t C_ROUTE_DONE = 0x6BF2; // travelled part behind the rider (#6B7C92 grey)
 static const uint16_t C_TEXT = 0xFFFF;
-static const uint16_t C_MUTED = 0xBDF7;
+static const uint16_t C_MUTED = 0x9D99;      // muted blue-grey (#9FB3C8)
+
+// Alpha-blend a foreground colour over the map background for anti-aliased
+// bitmaps (rider arrow). Values are RGB565.
+static inline uint16_t blend565(uint16_t fg, uint16_t bg, uint8_t a) {
+  if (a == 0) return bg;
+  if (a >= 250) return fg;
+  uint32_t r = ((((fg >> 11) & 31) * a) + (((bg >> 11) & 31) * (255 - a))) / 255;
+  uint32_t g = ((((fg >> 5) & 63) * a) + (((bg >> 5) & 63) * (255 - a))) / 255;
+  uint32_t b = (((fg & 31) * a) + ((bg & 31) * (255 - a))) / 255;
+  return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+template <typename G>
+static void drawArrowMask(G &g, int ox, int oy, uint16_t color) {
+  for (int j = 0; j < HUD_ARROW_H; j++) {
+    for (int i = 0; i < HUD_ARROW_W; i++) {
+      uint8_t a = HUD_ARROW_ALPHA[j * HUD_ARROW_W + i];
+      if (!a) continue;
+      g.drawPixel(ox + i, oy + j, blend565(color, C_BG, a));
+    }
+  }
+}
 
 static const float MAP_SCALE = 0.30f;    // pixels per metre
-static const int RIDER_X = 120;
-static const int RIDER_Y = 152;
+static const int RIDER_X = 114;
+static const int RIDER_Y = 156;
 static const double HUD_DEG_RAD = 0.017453292519943295;
 static const double HUD_EARTH_R = 6371000.0;
 
@@ -476,11 +506,51 @@ static void strokePoly(G &g, const HudPoly &poly, const MapFrame &f, float width
         if (aa) {
           g.drawWideLine(ax, ay, bx, by, width, color, color);
         } else {
-          g.drawLine((int)lroundf(ax), (int)lroundf(ay), (int)lroundf(bx), (int)lroundf(by), color);
+          // Plain rasterised line, optionally thick: draw parallel 1px lines
+          // offset along the segment normal (cheap, crisp, no AA cost).
+          int n = (int)lroundf(width);
+          if (n < 1) n = 1;
+          float dx = bx - ax, dy = by - ay;
+          float len = sqrtf(dx * dx + dy * dy);
+          if (n == 1 || len < 0.5f) {
+            g.drawLine((int)lroundf(ax), (int)lroundf(ay), (int)lroundf(bx), (int)lroundf(by), color);
+          } else {
+            float nox = -dy / len, noy = dx / len;
+            for (int k = 0; k < n; k++) {
+              float off = (float)k - (float)(n - 1) * 0.5f;
+              g.drawLine((int)lroundf(ax + nox * off), (int)lroundf(ay + noy * off),
+                         (int)lroundf(bx + nox * off), (int)lroundf(by + noy * off), color);
+            }
+          }
         }
       }
     }
     px = bx; py = by; pen = true;
+  }
+}
+
+template <typename G>
+static void strokeRoutePart(G &g, const HudPoly &poly, const MapFrame &f, int i0, int i1,
+                            float casingW, uint16_t casingCol, float lineW, uint16_t lineCol) {
+  if (i0 > i1) return;
+  for (int pass = 0; pass < 2; pass++) {
+    const float w = pass == 0 ? casingW : lineW;
+    const uint16_t col = pass == 0 ? casingCol : lineCol;
+    float px = 0.0f, py = 0.0f;
+    bool pen = false;
+    for (int i = i0; i <= i1 && i < (int)poly.count; i++) {
+      if (poly.xs[i] == BREAK_POINT && poly.ys[i] == BREAK_POINT) { pen = false; continue; }
+      if (poly.xs[i] == -32767) continue;
+      float sx = 0.0f, sy = 0.0f;
+      toScreen(poly, (uint16_t)i, f, sx, sy);
+      if (pen) {
+        float ax = px, ay = py, bx = sx, by = sy;
+        if (clipSegment(ax, ay, bx, by, -10.0f, -10.0f, 250.0f, 250.0f)) {
+          g.drawWideLine(ax, ay, bx, by, w, col, col);
+        }
+      }
+      px = sx; py = sy; pen = true;
+    }
   }
 }
 
@@ -511,110 +581,301 @@ static String fitText(G &g, const String &text, uint8_t font, int maxWidth) {
 /* ---------- vector manoeuvre icons (decoded from the nav icon byte) ---------- */
 
 template <typename G>
-static void drawManeuver(G &g, int cx, int cy, float s, int icon, uint16_t col, uint16_t bg) {
-  const float w = s * 0.34f;
-  (void)w;  // plain 1px lines: kept only to preserve call signatures
-  (void)bg;
-  auto px = [&](float x) { return cx + x * s; };
-  auto py = [&](float y) { return cy + y * s; };
-  auto leg = [&](float x0, float y0, float x1, float y1, float) {
-    if (fabsf(x0 - x1) < 0.001f && fabsf(y0 - y1) < 0.001f) return;
-    g.drawWideLine(px(x0), py(y0), px(x1), py(y1), 2.0f, col, bg);
-  };
-  auto head = [&](float tx, float ty, float dx, float dy) {
-    float len = sqrtf(dx * dx + dy * dy);
-    if (len < 1e-6f) return;
-    dx /= len; dy /= len;
-    float hl = 0.62f, hw = 0.52f;
-    float bx = tx - dx * hl, by = ty - dy * hl;
-    float nx = -dy, ny = dx;
-    g.fillTriangle(px(tx), py(ty), px(bx + nx * hw), py(by + ny * hw), px(bx - nx * hw), py(by - ny * hw), col);
-  };
+static void drawPlainSeg(G &g, float ax, float ay, float bx, float by, int thickness, uint16_t color) {
+  if (thickness < 1) thickness = 1;
+  float dx = bx - ax, dy = by - ay;
+  float len = sqrtf(dx * dx + dy * dy);
+  if (thickness == 1 || len < 0.5f) {
+    g.drawLine((int)lroundf(ax), (int)lroundf(ay), (int)lroundf(bx), (int)lroundf(by), color);
+    return;
+  }
+  float nox = -dy / len, noy = dx / len;
+  for (int k = 0; k < thickness; k++) {
+    float off = (float)k - (float)(thickness - 1) * 0.5f;
+    g.drawLine((int)lroundf(ax + nox * off), (int)lroundf(ay + noy * off),
+               (int)lroundf(bx + nox * off), (int)lroundf(by + noy * off), color);
+  }
+}
 
-  switch (icon) {
-    case 1:  // left
-      leg(0.42f, 0.86f, 0.42f, -0.30f, w);
-      leg(0.42f, -0.30f, -0.25f, -0.30f, w);
-      head(-0.95f, -0.30f, -1, 0);
-      break;
-    case 2:  // right
-      leg(-0.42f, 0.86f, -0.42f, -0.30f, w);
-      leg(-0.42f, -0.30f, 0.25f, -0.30f, w);
-      head(0.95f, -0.30f, 1, 0);
-      break;
-    case 3:  // slight left
-      leg(0.42f, 0.86f, 0.42f, 0.10f, w);
-      leg(0.42f, 0.10f, 0.0f, -0.44f, w);
-      head(-0.30f, -0.86f, -0.6f, -0.8f);
-      break;
-    case 4:  // slight right
-      leg(-0.42f, 0.86f, -0.42f, 0.10f, w);
-      leg(-0.42f, 0.10f, 0.0f, -0.44f, w);
-      head(0.30f, -0.86f, 0.6f, -0.8f);
-      break;
-    case 5:  // sharp left
-      leg(0.38f, 0.86f, 0.38f, -0.26f, w);
-      leg(0.38f, -0.26f, -0.245f, 0.245f, w);
-      head(-0.64f, 0.64f, -0.707f, 0.707f);
-      break;
-    case 6:  // sharp right
-      leg(-0.38f, 0.86f, -0.38f, -0.26f, w);
-      leg(-0.38f, -0.26f, 0.245f, 0.245f, w);
-      head(0.64f, 0.64f, 0.707f, 0.707f);
-      break;
-    case 7: {  // u-turn
-      leg(0.40f, 0.86f, 0.40f, -0.10f, w);
-      float prevx = 0.40f, prevy = -0.10f;
-      for (int i = 1; i <= 10; i++) {
-        float a = 3.14159265f * (float)i / 10.0f;
-        float x = 0.40f * cosf(a), y = -0.10f - 0.40f * sinf(a);
-        leg(prevx, prevy, x, y, w);
-        prevx = x; prevy = y;
-      }
-      leg(-0.40f, -0.10f, -0.40f, 0.34f, w);
-      head(-0.40f, 0.92f, 0, 1);
-      break;
+/**
+ * Road mesh with two weights: minor streets are a dim 1px slate mesh, major
+ * roads a brighter 2px line (like the reference look). Class changes arrive as
+ * off-screen marker points (-32767,-32767) major / (-32767,-32766) minor.
+ */
+template <typename G>
+static void strokeRoads(G &g, const HudPoly &poly, const MapFrame &f) {
+  if (!poly.valid || poly.count == 0) return;
+  for (uint16_t i = 0; i < poly.count; i++) toScreen(poly, i, f, sProjX[i], sProjY[i]);
+  bool pen = false, major = false;
+  float px = 0.0f, py = 0.0f;
+  for (uint16_t i = 0; i < poly.count; i++) {
+    const int16_t xi = poly.xs[i], yi = poly.ys[i];
+    if (xi == -32767 && (yi == -32767 || yi == -32766)) {
+      major = (yi == -32767);
+      pen = false;
+      continue;
     }
-    case 8: {  // arrival: chequered flag
-      leg(-0.32f, 0.86f, -0.32f, -0.86f, w * 0.8f);
-      const float x0 = -0.22f, y0 = -0.86f, cw = 0.36f, ch = 0.36f;
-      for (int r = 0; r < 2; r++) {
-        for (int c = 0; c < 3; c++) {
-          uint16_t cc = ((r + c) & 1) ? bg : col;
-          int rx = (int)lroundf(px(x0 + c * cw)), ry = (int)lroundf(py(y0 + r * ch));
-          int rw = (int)lroundf(px(x0 + (c + 1) * cw)) - rx + 1;
-          int rh = (int)lroundf(py(y0 + (r + 1) * ch)) - ry;
-          g.fillRect(rx, ry, rw, rh, cc);
-        }
+    if (xi == BREAK_POINT && yi == BREAK_POINT) { pen = false; continue; }
+    float bx = sProjX[i], by = sProjY[i];
+    if (pen) {
+      float ax = px, ay = py;
+      if (clipSegment(ax, ay, bx, by, -10.0f, -10.0f, 250.0f, 250.0f)) {
+        if (major) drawPlainSeg(g, ax, ay, bx, by, 2, C_ROAD);
+        else        drawPlainSeg(g, ax, ay, bx, by, 1, C_ROAD_MINOR);
       }
-      break;
     }
-    case 9: {  // roundabout
-      const float r = 0.46f;
-      float prevx = 0.0f, prevy = -r;
-      for (int i = 1; i <= 20; i++) {
-        float a = -1.5707963f + 6.2831853f * (float)i / 20.0f;
-        float x = r * cosf(a), y = r * sinf(a);
-        leg(prevx, prevy, x, y, w * 0.72f);
-        prevx = x; prevy = y;
-      }
-      leg(0.20f, -0.42f, 0.40f, -0.64f, w * 0.72f);
-      head(0.74f, -0.98f, 0.6f, -0.6f);
-      break;
-    }
-    default:  // 0: straight ahead / depart
-      leg(0.0f, 0.86f, 0.0f, -0.36f, w);
-      head(0.0f, -0.94f, 0, -1);
-      break;
+    px = bx; py = by; pen = true;
+  }
+}
+
+/* ---------- curvy manoeuvre icons (rounded strokes + filled arrowheads) ---------- */
+
+struct IconPath {
+  float x[180];
+  float y[180];
+  int n;
+};
+
+static void iconBegin(IconPath &p, float x, float y) { p.n = 1; p.x[0] = x; p.y[0] = y; }
+
+static void iconLine(IconPath &p, float x0, float y0, float x1, float y1) {
+  const float dx = x1 - x0, dy = y1 - y0;
+  const float len = sqrtf(dx * dx + dy * dy);
+  int steps = (int)ceilf(len / 0.050f);
+  if (steps < 1) steps = 1;
+  for (int i = 1; i <= steps && p.n < 180; i++) {
+    float t = (float)i / (float)steps;
+    p.x[p.n] = x0 + dx * t;
+    p.y[p.n] = y0 + dy * t;
+    p.n++;
+  }
+}
+
+// Angles in degrees: 0 = right, 90 = up, 180 = left, 270 = down (screen y grows downward).
+static void iconArc(IconPath &p, float cx, float cy, float r, float a0, float a1) {
+  const float span = (a1 - a0) * 0.017453292f;
+  int steps = (int)ceilf(fabsf(span) * r / 0.050f);
+  if (steps < 1) steps = 1;
+  for (int i = 1; i <= steps && p.n < 180; i++) {
+    float a = (a0 + (a1 - a0) * (float)i / (float)steps) * 0.017453292f;
+    p.x[p.n] = cx + r * cosf(a);
+    p.y[p.n] = cy - r * sinf(a);
+    p.n++;
+  }
+}
+
+// Draws the stroke as overlapping anti-aliased dots: a smooth rounded line with round caps.
+template <typename G>
+static void iconStroke(G &g, const IconPath &p, int cx, int cy, float s, uint16_t col) {
+  for (int i = 0; i < p.n; i++) {
+    int x = (int)lroundf(cx + p.x[i] * s);
+    int y = (int)lroundf(cy + p.y[i] * s);
+    g.fillSmoothCircle(x, y, 1, col, col);
   }
 }
 
 template <typename G>
-static void drawRider(G &g) {
-  const int x = RIDER_X, y = RIDER_Y;
-  // Classic navigation marker: solid upward arrow with a short tail shaft.
-  g.fillTriangle(x, y - 17, x - 14, y + 11, x + 14, y + 11, C_TEXT);
-  g.fillRect(x - 4, y + 11, 8, 8, C_TEXT);
+static void iconHead(G &g, float tx, float ty, float dx, float dy, float s, uint16_t col) {
+  const float len = sqrtf(dx * dx + dy * dy);
+  if (len < 1e-5f) return;
+  dx /= len; dy /= len;
+  const float hl = 0.50f * s, hw = 0.40f * s;
+  const float bx = tx - dx * hl, by = ty - dy * hl;
+  const float nx = -dy, ny = dx;
+  g.fillTriangle((int)lroundf(tx), (int)lroundf(ty),
+                 (int)lroundf(bx + nx * hw), (int)lroundf(by + ny * hw),
+                 (int)lroundf(bx - nx * hw), (int)lroundf(by - ny * hw), col);
+}
+
+/**
+ * Turn icons like modern map apps: one continuous rounded stroke with a filled
+ * triangular head. Codes match the HUD protocol:
+ * 0 straight, 1 left, 2 right, 3 slight left, 4 slight right, 5 sharp left,
+ * 6 sharp right, 7 u-turn, 8 arrive (flag), 9 roundabout.
+ */
+template <typename G>
+static void drawManeuver(G &g, int cx, int cy, float s, int icon, uint16_t col, uint16_t bg) {
+  (void)bg;
+  IconPath p; p.n = 0;
+
+  if (icon == 8) {  // arrival: chequered flag (small pictogram)
+    auto px = [&](float x) { return cx + x * s; };
+    auto py = [&](float y) { return cy + y * s; };
+    g.drawLine((int)lroundf(px(-0.32f)), (int)lroundf(py(0.86f)), (int)lroundf(px(-0.32f)), (int)lroundf(py(-0.86f)), col);
+    g.drawLine((int)lroundf(px(-0.28f)), (int)lroundf(py(0.86f)), (int)lroundf(px(-0.28f)), (int)lroundf(py(-0.86f)), col);
+    const float x0 = -0.24f, y0 = -0.86f, cw = 0.36f, ch = 0.36f;
+    for (int r = 0; r < 2; r++) {
+      for (int c = 0; c < 3; c++) {
+        if (((r + c) & 1) == 0) {
+          int rx = (int)lroundf(px(x0 + c * cw)), ry = (int)lroundf(py(y0 + r * ch));
+          int rw = (int)lroundf(px(x0 + (c + 1) * cw)) - rx;
+          int rh = (int)lroundf(py(y0 + (r + 1) * ch)) - ry;
+          g.fillRect(rx, ry, rw, rh, col);
+        }
+      }
+    }
+    return;
+  }
+
+  switch (icon) {
+    case 1:  // left turn
+      iconBegin(p, 0.36f, 0.86f);
+      iconLine(p, 0.36f, 0.86f, 0.36f, 0.02f);
+      iconArc(p, -0.02f, 0.02f, 0.38f, 0.0f, 90.0f);
+      iconLine(p, -0.02f, -0.36f, -0.46f, -0.36f);
+      iconStroke(g, p, cx, cy, s, col);
+      iconHead(g, cx - 0.68f * s, cy - 0.36f * s, -1, 0, s, col);
+      break;
+    case 2:  // right turn
+      iconBegin(p, -0.36f, 0.86f);
+      iconLine(p, -0.36f, 0.86f, -0.36f, 0.02f);
+      iconArc(p, 0.02f, 0.02f, 0.38f, 180.0f, 90.0f);
+      iconLine(p, 0.02f, -0.36f, 0.46f, -0.36f);
+      iconStroke(g, p, cx, cy, s, col);
+      iconHead(g, cx + 0.68f * s, cy - 0.36f * s, 1, 0, s, col);
+      break;
+    case 3: {  // slight left (gentle bend, 45-degree exit)
+      iconBegin(p, 0.30f, 0.86f);
+      iconLine(p, 0.30f, 0.86f, 0.30f, 0.30f);
+      iconArc(p, -0.05f, 0.30f, 0.35f, 0.0f, 45.0f);
+      const float ex = -0.05f + 0.35f * 0.7071f, ey = 0.30f - 0.35f * 0.7071f;
+      iconLine(p, ex, ey, ex - 0.46f, ey - 0.46f);
+      iconStroke(g, p, cx, cy, s, col);
+      iconHead(g, cx + (ex - 0.69f) * s, cy + (ey - 0.69f) * s, -0.7071f, -0.7071f, s, col);
+      break;
+    }
+    case 4: {  // slight right
+      iconBegin(p, -0.30f, 0.86f);
+      iconLine(p, -0.30f, 0.86f, -0.30f, 0.30f);
+      iconArc(p, 0.05f, 0.30f, 0.35f, 180.0f, 135.0f);
+      const float ex = 0.05f - 0.35f * 0.7071f, ey = 0.30f - 0.35f * 0.7071f;
+      iconLine(p, ex, ey, ex + 0.46f, ey - 0.46f);
+      iconStroke(g, p, cx, cy, s, col);
+      iconHead(g, cx + (ex + 0.69f) * s, cy + (ey - 0.69f) * s, 0.7071f, -0.7071f, s, col);
+      break;
+    }
+    case 5:  // sharp left (hook curving down-left)
+      iconBegin(p, 0.36f, 0.82f);
+      iconLine(p, 0.36f, 0.82f, 0.36f, 0.02f);
+      iconArc(p, 0.0f, 0.02f, 0.36f, 0.0f, 140.0f);
+      iconLine(p, -0.276f, -0.211f, -0.404f, -0.057f);
+      iconStroke(g, p, cx, cy, s, col);
+      iconHead(g, cx - 0.56f * s, cy + 0.13f * s, -0.64f, 0.77f, s, col);
+      break;
+    case 6:  // sharp right (hook curving down-right)
+      iconBegin(p, -0.36f, 0.82f);
+      iconLine(p, -0.36f, 0.82f, -0.36f, 0.02f);
+      iconArc(p, 0.0f, 0.02f, 0.36f, 180.0f, 40.0f);
+      iconLine(p, 0.276f, -0.211f, 0.404f, -0.057f);
+      iconStroke(g, p, cx, cy, s, col);
+      iconHead(g, cx + 0.56f * s, cy + 0.13f * s, 0.64f, 0.77f, s, col);
+      break;
+    case 7:  // u-turn
+      iconBegin(p, 0.36f, 0.86f);
+      iconLine(p, 0.36f, 0.86f, 0.36f, 0.02f);
+      iconArc(p, 0.0f, 0.02f, 0.36f, 0.0f, 180.0f);
+      iconLine(p, -0.36f, 0.02f, -0.36f, 0.36f);
+      iconStroke(g, p, cx, cy, s, col);
+      iconHead(g, cx - 0.36f * s, cy + 0.62f * s, 0, 1, s, col);
+      break;
+    case 9:  // roundabout: ring with an exit arrow
+      iconBegin(p, 0.0f, 0.86f);
+      iconLine(p, 0.0f, 0.86f, 0.0f, 0.40f);
+      iconArc(p, 0.0f, -0.02f, 0.42f, 270.0f, 510.0f);
+      iconStroke(g, p, cx, cy, s, col);
+      iconHead(g, cx - 0.42f * s, cy - 0.22f * s, -0.5f, 0.86f, s, col);
+      break;
+    default:  // 0: straight ahead / depart
+      iconBegin(p, 0.0f, 0.86f);
+      iconLine(p, 0.0f, 0.86f, 0.0f, -0.40f);
+      iconStroke(g, p, cx, cy, s, col);
+      iconHead(g, cx, cy - 0.68f * s, 0, -1, s, col);
+      break;
+  }
+}
+
+// Rotated arrowhead around the rider anchor: inverse-rotates each pixel and
+// bilinearly samples the 36x36 alpha mask. `angle` is clockwise from straight up.
+template <typename G>
+static void drawRotatedArrow(G &g, int cx, int cy, float angle, uint16_t color) {
+  const float ca = cosf(angle), sa = sinf(angle);
+  const float half = (HUD_ARROW_W - 1) * 0.5f;
+  const int R = 23;
+  for (int v = -R; v <= R; v++) {
+    for (int u = -R; u <= R; u++) {
+      float su = u * ca + v * sa + half;
+      float sv = -u * sa + v * ca + half;
+      if (su < 0.0f || sv < 0.0f || su > HUD_ARROW_W - 1.0f || sv > HUD_ARROW_H - 1.0f) continue;
+      int x0 = (int)su, y0 = (int)sv;
+      float fx = su - x0, fy = sv - y0;
+      int x1 = x0 + 1 < HUD_ARROW_W ? x0 + 1 : x0;
+      int y1 = y0 + 1 < HUD_ARROW_H ? y0 + 1 : y0;
+      float a00 = HUD_ARROW_ALPHA[y0 * HUD_ARROW_W + x0];
+      float a10 = HUD_ARROW_ALPHA[y0 * HUD_ARROW_W + x1];
+      float a01 = HUD_ARROW_ALPHA[y1 * HUD_ARROW_W + x0];
+      float a11 = HUD_ARROW_ALPHA[y1 * HUD_ARROW_W + x1];
+      float a = (a00 * (1.0f - fx) + a10 * fx) * (1.0f - fy) + (a01 * (1.0f - fx) + a11 * fx) * fy;
+      if (a < 8.0f) continue;
+      uint8_t ai = (uint8_t)(a > 255.0f ? 255.0f : a);
+      g.drawPixel(cx + u, cy + v, blend565(color, C_BG, ai));
+    }
+  }
+}
+
+template <typename G>
+static void drawRider(G &g, float angle = 0.0f) {
+  // Navigation arrowhead like the app / reference, rotated to follow the route.
+  // A 1px dark outline keeps it readable over roads and the yellow route line.
+  drawRotatedArrow(g, RIDER_X - 1, RIDER_Y, angle, C_BG);
+  drawRotatedArrow(g, RIDER_X + 1, RIDER_Y, angle, C_BG);
+  drawRotatedArrow(g, RIDER_X, RIDER_Y - 1, angle, C_BG);
+  drawRotatedArrow(g, RIDER_X, RIDER_Y + 1, angle, C_BG);
+  drawRotatedArrow(g, RIDER_X, RIDER_Y, angle, C_TEXT);
+}
+
+/** Clockwise arrow angle (rad, 0 = up) so the arrow follows the route under the rider.
+ *  bestIdxOut receives the index of the route segment nearest the rider (or -1). */
+static float routeTangentIndex(const HudPoly &route, const MapFrame &f, int &bestIdxOut) {
+  bestIdxOut = -1;
+  if (!route.valid || route.count < 2) return 0.0f;
+  float bestD = 1e12f;
+  int bestI = -1;
+  for (uint16_t i = 0; i + 1 < route.count; i++) {
+    const int16_t x0 = route.xs[i], y0 = route.ys[i], x1 = route.xs[i + 1], y1 = route.ys[i + 1];
+    if ((x0 == BREAK_POINT && y0 == BREAK_POINT) || (x1 == BREAK_POINT && y1 == BREAK_POINT)) continue;
+    if (x0 == -32767 || x1 == -32767) continue;
+    const float dx = (float)x1 - x0, dy = (float)y1 - y0;
+    const float L2 = dx * dx + dy * dy;
+    if (L2 < 0.5f) continue;
+    float t = ((float)(f.rx - x0) * dx + (float)(f.ry - y0) * dy) / L2;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    const float ex = (float)x0 + dx * t - (float)f.rx;
+    const float ey = (float)y0 + dy * t - (float)f.ry;
+    const float d = ex * ex + ey * ey;
+    if (d < bestD) { bestD = d; bestI = i; }
+  }
+  if (bestI < 0 || bestD > 120.0f * 120.0f) return 0.0f;  // rider far off the line: keep heading up
+  bestIdxOut = bestI;
+  const float dx = (float)route.xs[bestI + 1] - route.xs[bestI];
+  const float dy = (float)route.ys[bestI + 1] - route.ys[bestI];
+  const float right = dx * f.cosH - dy * f.sinH;
+  const float fwd = dx * f.sinH + dy * f.cosH;
+  return atan2f(right, fwd);
+}
+
+// North indicator placed on the rim in the heading-up map, like the round
+// navigation displays in the reference screenshots. Skipped where it would
+// collide with the turn card or the speed pill.
+template <typename G>
+static void drawCompassN(G &g, float cosH, float sinH) {
+  (void)cosH; (void)sinH;
+  // Compass badge pinned near the top of the dial, like the reference HUD.
+  g.fillSmoothCircle(120, 62, 11, C_CARD, C_CARD);
+  g.setTextDatum(MC_DATUM);
+  g.setTextFont(2);
+  g.setTextColor(C_TEXT, C_CARD);
+  g.drawString("N", 120, 62);
 }
 
 /* ---------- text formatting for the HUD ---------- */
@@ -648,6 +909,8 @@ static void formatRemainingRow(uint32_t metres, uint16_t eta, char *out, size_t 
   snprintf(out, n, "%s | %s", rem, etaStr);
 }
 
+static String fitSmooth(const String &text, int maxWidth);
+
 static inline bool routeActive(const HudView &v) {
   return v.nav.valid && v.nav.icon != NO_ROUTE_ICON;
 }
@@ -663,86 +926,137 @@ static void drawHudFrame(G &g, const HudView &v) {
   const float cosH = cosf(rad), sinH = sinf(rad);
   const bool active = routeActive(v);
 
-  /* ---- map layer: roads, then route (cased), then destination + rider ---- */
+  /* ---- map layer: street mesh, yellow route, destination, rider ---- */
   if (havePose) {
     if (v.roads.valid && v.roads.count > 0) {
       MapFrame f = frameFor(v.roads, v.pose.lat, v.pose.lon, cosH, sinH);
-      strokePoly(g, v.roads, f, 1.6f, C_ROAD, false);
+      strokeRoads(g, v.roads, f);
     }
+    float arrowAngle = 0.0f;
     if (active && v.route.valid && v.route.count > 0) {
       MapFrame f = frameFor(v.route, v.pose.lat, v.pose.lon, cosH, sinH);
-      strokePoly(g, v.route, f, 7.0f, C_BG, true);
-      strokePoly(g, v.route, f, 4.2f, C_ROUTE, true);
+      int ri = -1;
+      arrowAngle = routeTangentIndex(v.route, f, ri);
+      const int last = (int)v.route.count - 1;
+      if (ri > 0) {
+        // travelled part behind the rider: muted grey so progress reads at a glance
+        strokeRoutePart(g, v.route, f, 0, ri, 8.0f, C_BG, 5.5f, C_ROUTE_DONE);
+        strokeRoutePart(g, v.route, f, ri, last, 9.0f, C_BG, 6.0f, C_ROUTE);
+      } else {
+        strokeRoutePart(g, v.route, f, 0, last, 9.0f, C_BG, 6.0f, C_ROUTE);
+      }
     }
     if (active && (v.nav.destLat != 0 || v.nav.destLon != 0)) {
       float dx = 0.0f, dy = 0.0f;
       projectAbs(v.nav.destLat, v.nav.destLon, v.pose.lat, v.pose.lon, cosH, sinH, dx, dy);
       if (dx > 8.0f && dx < 232.0f && dy > 8.0f && dy < 232.0f) {
         int ix = (int)lroundf(dx), iy = (int)lroundf(dy);
-        g.fillSmoothCircle(ix, iy, 7, C_BG, C_BG);
-        g.fillSmoothCircle(ix, iy, 5, C_TEXT, C_TEXT);
+        g.fillSmoothCircle(ix, iy, 6, C_BG, C_BG);
+        g.fillSmoothCircle(ix, iy, 4, C_TEXT, C_TEXT);
         g.fillSmoothCircle(ix, iy, 2, C_ROUTE, C_TEXT);
       }
     }
-    drawRider(g);
+    drawRider(g, arrowAngle);
   }
 
-  /* ---- next-turn card ---- */
-  if (active) {
-    const int cardX = 54, cardY = 26, cardW = 132, cardH = 80;
-    g.fillRoundRect(cardX, cardY, cardW, cardH, 18, C_CARD);
-    drawManeuver(g, 88, 56, 19.0f, (int)v.nav.icon, C_TEXT, C_CARD);
+  /* ---- floating text: Rubik smooth, subtle shadow, mock layout ---- */
+  // Left-middle: turn icon + distance. Bottom-centre: remaining | ETA.
+  // Right-middle: speed stack. Rim: N compass orbiting toward true north.
+  bool streetBig = false;
 
+  if (active) {
+    drawManeuver(g, 15, 120, 9.0f, (int)v.nav.icon, C_TEXT, C_BG);
+  }
+
+  // street label in the big font only when the whole name fits (no ellipsis)
+  if (active && v.nav.street[0]) {
+    tft.loadFont(RUBIK21);
+    String st = String(v.nav.street);
+    if (tft.textWidth(st) <= 96) {
+      streetBig = true;
+      tft.setTextDatum(MC_DATUM);
+      tft.setTextColor(C_BG, C_BG);
+      tft.drawString(st.c_str(), 157, 148);
+      tft.setTextColor(C_TEXT, C_BG);
+      tft.drawString(st.c_str(), 156, 147);
+    }
+    tft.unloadFont();
+  }
+
+  // medium font: distance (left) + speed number (right)
+  tft.loadFont(RUBIK15);
+  if (active) {
     char dist[16];
     formatNextDistance(v.nav.nextDistance, dist, sizeof(dist));
-    g.setTextFont(4);
-    if (g.textWidth(dist) > 72) {
-      // Drop the space first, then fall back to the small font for odd values.
-      char compact[16];
-      size_t w = 0;
-      for (size_t i = 0; dist[i] && w + 1 < sizeof(compact); i++) {
-        if (dist[i] != ' ') compact[w++] = dist[i];
-      }
-      compact[w] = 0;
-      if (g.textWidth(compact) <= 72) {
-        drawCentered(g, compact, 148, 54, 4, C_TEXT, C_CARD);
-      } else {
-        drawCentered(g, dist, 148, 54, 2, C_TEXT, C_CARD);
-      }
-    } else {
-      drawCentered(g, dist, 148, 54, 4, C_TEXT, C_CARD);
-    }
-
-    char row[48];
-    formatRemainingRow(v.nav.remaining, v.nav.etaMinutes, row, sizeof(row));
-    String rowFit = fitText(g, String(row), 2, 122);
-    drawCentered(g, rowFit.c_str(), 120, 89, 2, C_MUTED, C_CARD);
-
-    if (v.nav.street[0]) {
-      String s = fitText(g, String(v.nav.street), 2, 156);
-      g.setTextFont(2);
-      int tw = g.textWidth(s);
-      int pw = tw + 26;
-      if (pw > 184) pw = 184;
-      g.fillRoundRect(120 - pw / 2, 112, pw, 22, 11, C_CARD);
-      drawCentered(g, s.c_str(), 120, 123, 2, C_TEXT, C_CARD);
-    }
-  } else if (havePose) {
-    g.fillRoundRect(51, 36, 138, 28, 14, C_CARD);
-    drawCentered(g, "No route planned", 120, 50, 2, C_TEXT, C_CARD);
+    String ds = fitSmooth(String(dist), 88);
+    tft.setTextDatum(ML_DATUM);
+    tft.setTextColor(C_BG, C_BG);
+    tft.drawString(ds.c_str(), 32, 121);
+    tft.setTextColor(C_TEXT, C_BG);
+    tft.drawString(ds.c_str(), 31, 120);
   }
-
-  if (!havePose) {
-    drawCentered(g, "Waiting for GPS...", 120, 138, 2, C_MUTED, C_BG);
-  }
-
-  /* ---- speed pill ---- */
   if (havePose) {
-    g.fillRoundRect(68, 174, 104, 48, 14, C_CARD);
     char sp[8];
     snprintf(sp, sizeof(sp), "%d", (int)((v.pose.speed10 + 5) / 10));
-    drawCentered(g, sp, 102, 198, 4, C_TEXT, C_CARD);
-    drawCentered(g, "km/h", 149, 199, 2, C_MUTED, C_CARD);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(C_BG, C_BG);
+    tft.drawString(sp, 216, 121);
+    tft.setTextColor(C_TEXT, C_BG);
+    tft.drawString(sp, 215, 120);
+  }
+  tft.unloadFont();
+
+  // small font: ETA row, long street names, N compass, idle texts
+  tft.loadFont(RUBIK13);
+  if (active) {
+    char row[48];
+    formatRemainingRow(v.nav.remaining, v.nav.etaMinutes, row, sizeof(row));
+    String rf = fitSmooth(String(row), 150);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(C_BG, C_BG);
+    tft.drawString(rf.c_str(), 121, 214);
+    tft.setTextColor(C_TEXT, C_BG);
+    tft.drawString(rf.c_str(), 120, 213);
+
+    if (v.nav.street[0] && !streetBig) {
+      String st = String(v.nav.street);  // full name, no ellipsis
+      tft.setTextDatum(MC_DATUM);
+      tft.setTextColor(C_BG, C_BG);
+      tft.drawString(st.c_str(), 157, 148);
+      tft.setTextColor(C_TEXT, C_BG);
+      tft.drawString(st.c_str(), 156, 147);
+    }
+  } else if (havePose) {
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(C_MUTED, C_BG);
+    tft.drawString("No route planned", 120, 96);
+  }
+  if (!havePose) {
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(C_MUTED, C_BG);
+    tft.drawString("Waiting for GPS...", 120, 138);
+  }
+  if (havePose) {
+    // compass badge: orbits near the rim to point at true north
+    const float ncx = -sinH, ncy = -cosH;
+    const int nbx = (int)lroundf(120.0f + ncx * 106.0f);
+    const int nby = (int)lroundf(120.0f + ncy * 106.0f);
+    tft.fillSmoothCircle(nbx, nby, 10, C_CARD, C_CARD);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(C_TEXT, C_CARD);
+    tft.drawString("N", nbx, nby);
+  }
+  tft.unloadFont();
+
+  // tiny font: km/h unit under the speed number (right edge)
+  if (havePose) {
+    tft.loadFont(RUBIK10);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(C_BG, C_BG);
+    tft.drawString("km/h", 217, 136);
+    tft.setTextColor(C_MUTED, C_BG);
+    tft.drawString("km/h", 216, 135);
+    tft.unloadFont();
   }
 }
 
@@ -752,8 +1066,7 @@ static void drawHudFrame(G &g, const HudView &v) {
 
 enum ScreenMode { SCREEN_WAIT, SCREEN_HUD, SCREEN_FRAME };
 static ScreenMode screenMode = SCREEN_WAIT;
-static String gWaitL1, gWaitL2;
-static bool gWaitingShown = false;
+static String gIdleKey;
 static uint32_t lastBleMs = 0;
 static uint32_t lastHudDrawMs = 0;
 static bool hudNeedsDraw = false;
@@ -761,22 +1074,119 @@ static bool hadBleData = false;
 static bool hudSpriteReady = false;
 static bool hudSprite8bit = false;
 
-static void showWait(const String &line1, const String &line2, bool force) {
-  if (!force && gWaitingShown && line1 == gWaitL1 && line2 == gWaitL2) return;
-  gWaitL1 = line1;
-  gWaitL2 = line2;
-  gWaitingShown = true;
-  tft.fillScreen(TFT_BLACK);
+/* ---------- brand splash (pure black & white, like a minimal ride app) ---------- */
+
+static const uint16_t C_BW_BG = 0x0000;     // pure black
+static const uint16_t C_BW_TEXT = 0xFFFF;   // pure white
+static const uint16_t C_BW_MUTED = 0x8C71;  // neutral grey for the quiet status line
+static const uint16_t C_BW_PILL = 0x10C3;   // #15181D chip background
+static const uint16_t C_BW_FAINT = 0x5ACB;  // dim grey footer hint
+
+// Alpha mask bitmap (white ink over `bg`), with an optional opacity 0..255 so
+// the splash can fade the mark in without needing a framebuffer.
+template <typename G>
+static void drawMaskAlpha(G &g, const uint8_t *mask, int w, int h, int ox, int oy,
+                          uint16_t color, uint16_t bg, uint8_t opacity) {
+  for (int j = 0; j < h; j++) {
+    for (int i = 0; i < w; i++) {
+      uint8_t a = mask[j * w + i];
+      if (!a) continue;
+      if (opacity < 255) a = (uint8_t)(((uint16_t)a * opacity) >> 8);
+      if (!a) continue;
+      g.drawPixel(ox + i, oy + j, blend565(color, bg, a));
+    }
+  }
+}
+
+// Truncates text with an ellipsis for the currently loaded smooth font.
+static String fitSmooth(const String &text, int maxWidth) {
+  if (tft.textWidth(text) <= maxWidth) return text;
+  String t = text;
+  while (t.length() > 1 && tft.textWidth(t + "...") > maxWidth) t.remove(t.length() - 1);
+  return t + "...";
+}
+
+// Power-on animation: the navigation arrowhead rises and fades in, the MotoNav
+// wordmark fades up under it, then a thin underline extends. Monochrome and
+// quiet, roughly 1.6 s.
+static void playBootSplash() {
   tft.setTextWrap(false);
+  tft.fillScreen(C_BW_BG);
+
+  const int ax = 120 - HUD_LOGO_W / 2;   // 78
+  const int ay = 108 - HUD_LOGO_H / 2;   // 66
+
+  // 1. arrowhead: fade in while rising ~10 px
+  for (int f = 0; f <= 16; f++) {
+    uint8_t op = (uint8_t)(f * 255 / 16);
+    int dy = (10 * (16 - f)) / 16;
+    tft.fillRect(ax - 2, ay - 12, HUD_LOGO_W + 4, HUD_LOGO_H + 18, C_BW_BG);
+    drawMaskAlpha(tft, HUD_LOGO_ALPHA, HUD_LOGO_W, HUD_LOGO_H, ax, ay + dy, C_BW_TEXT, C_BW_BG, op);
+    delay(18);
+  }
+
+  // 2. wordmark: stepped fade from black to white (Rubik, anti-aliased)
+  const int wy = 176;
+  tft.loadFont(RUBIK21);
   tft.setTextDatum(MC_DATUM);
-  tft.setTextFont(4);
-  tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft.drawString("FS Mini Nav", 120, 84);
-  tft.setTextFont(2);
-  tft.setTextColor(C_ROUTE, TFT_BLACK);
-  tft.drawString(line1, 120, 126);
-  tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft.drawString(line2, 120, 150);
+  for (int f = 1; f <= 8; f++) {
+    uint8_t op = (uint8_t)(f * 255 / 8);
+    tft.fillRect(28, wy - 20, 184, 40, C_BW_BG);
+    tft.setTextColor(blend565(C_BW_TEXT, C_BW_BG, op), C_BW_BG);
+    tft.drawString("MotoNav", 120, wy);
+    delay(28);
+  }
+  tft.unloadFont();
+
+  // 3. thin underline: grows from the centre
+  for (int w = 0; w <= 64; w += 8) {
+    tft.fillRect(120 - w / 2, 203, w, 3, C_BW_TEXT);
+    delay(16);
+  }
+
+  delay(650);
+}
+
+// Idle / waiting screen when no HUD is being drawn: small monochrome brand
+// lock-up and one subtle status chip near the bottom (never a full page of
+// raw text).
+static void drawIdleScreen(const String &status, const String &hint) {
+  String key = status + "|" + hint;
+  if (gIdleKey == key) return;
+  gIdleKey = key;
+
+  tft.setTextWrap(false);
+  tft.fillScreen(C_BW_BG);
+
+  drawMaskAlpha(tft, HUD_ARROW_ALPHA, HUD_ARROW_W, HUD_ARROW_H,
+                120 - HUD_ARROW_W / 2, 64, C_BW_TEXT, C_BW_BG, 255);
+
+  tft.loadFont(RUBIK21);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(C_BW_TEXT, C_BW_BG);
+  tft.drawString("MotoNav", 120, 134);
+  tft.unloadFont();
+
+  // quiet status chip: dot + short text, muted grey on a dark pill
+  tft.loadFont(RUBIK13);
+  String txt = fitSmooth(status, 176);
+  int tw = tft.textWidth(txt);
+  int pw = tw + 34;
+  if (pw > 212) pw = 212;
+  const int px = 120 - pw / 2, py = 172;
+  tft.fillRoundRect(px, py, pw, 26, 13, C_BW_PILL);
+  tft.fillSmoothCircle(px + 14, py + 13, 3, C_BW_MUTED, C_BW_PILL);
+  tft.setTextDatum(ML_DATUM);
+  tft.setTextColor(C_BW_MUTED, C_BW_PILL);
+  tft.drawString(txt.c_str(), px + 24, py + 13);
+
+  if (hint.length()) {
+    String h = fitSmooth(hint, 196);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(C_BW_FAINT, C_BW_BG);
+    tft.drawString(h.c_str(), 120, 214);
+  }
+  tft.unloadFont();
 }
 
 /* ---------- Wi-Fi frame (JPEG) path ---------- */
@@ -814,7 +1224,7 @@ static void drawHudToScreen() {
   } else {
     drawHudFrame(tft, gView);
   }
-  gWaitingShown = false;
+  gIdleKey = "";
 
   static uint32_t hudDrawCount = 0;
   static uint32_t hudWorstMs = 0;
@@ -845,9 +1255,9 @@ static String wifiLine() {
 
 static const char SETUP_HTML[] =
   "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
-  "<title>FS Mini Nav setup</title>"
+  "<title>MotoNav setup</title>"
   "<style>body{font-family:system-ui;margin:24px;color:#111}input{width:100%;padding:12px;margin:8px 0 16px;border:1px solid #bbb;border-radius:8px;font-size:16px}button{background:#14181d;color:#fff;border:0;padding:13px 20px;border-radius:10px;font-size:16px;width:100%}</style>"
-  "<h2>FS Mini Nav — Wi-Fi setup</h2>"
+  "<h2>MotoNav — Wi-Fi setup</h2>"
   "<p>Enter your <b>iPhone Personal Hotspot</b> name and password. "
   "The display will connect to it on every boot.</p>"
   "<form method='POST' action='/save'>"
@@ -865,8 +1275,8 @@ static void setupRoutes(bool setupMode) {
     } else {
       String ip = WiFi.localIP().toString();
       String html = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
-                    "<title>FS Mini Nav display</title><body style='font-family:system-ui;margin:24px'>"
-                    "<h2>FS Mini Nav display</h2><p>IP: " + ip + "</p><p>Frames received: " +
+                    "<title>MotoNav display</title><body style='font-family:system-ui;margin:24px'>"
+                    "<h2>MotoNav display</h2><p>IP: " + ip + "</p><p>Frames received: " +
                     String(frameCount) + "</p><p>Send frames from the app to http://" + ip + "/frame</p></body>";
       req->send(200, "text/html", html);
     }
@@ -977,33 +1387,16 @@ static void serviceWifi() {
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.println("\nFS Mini Nav display starting...");
+  Serial.println("\nMotoNav display starting...");
 
   tft.init();
   tft.setRotation(0);
-  tft.fillScreen(TFT_BLACK);
+  tft.fillScreen(C_BW_BG);
 
-  // Boot-time display self-test: solid fills so a wiring/power fault is easy
-  // to spot. If the panel stays grey/blank through all five, the wiring to
-  // the module (or its power/backlight) is wrong, not the HUD code.
-  Serial.println("[tft] self-test: RED");
-  tft.fillScreen(TFT_RED);
-  delay(450);
-  Serial.println("[tft] self-test: GREEN");
-  tft.fillScreen(TFT_GREEN);
-  delay(450);
-  Serial.println("[tft] self-test: BLUE");
-  tft.fillScreen(TFT_BLUE);
-  delay(450);
-  Serial.println("[tft] self-test: WHITE");
-  tft.fillScreen(TFT_WHITE);
-  delay(450);
-  tft.fillScreen(C_ROUTE);  // amber
-  delay(450);
-  Serial.println("[tft] self-test done");
-  tft.fillScreen(TFT_BLACK);
-
-  showWait("Starting...", "", true);
+  // Power-on brand animation (monochrome), then radios come up while the
+  // final frame is held; loop() switches to the idle screen once ready.
+  playBootSplash();
+  gIdleKey = "";
 
   prefs.begin("fsnav", false);
   savedSsid = prefs.getString("ssid", "");
@@ -1051,7 +1444,7 @@ void loop() {
       frameCount++;
       lastFrameShownMs = millis();
       screenMode = SCREEN_FRAME;
-      gWaitingShown = false;
+      gIdleKey = "";
       Serial.printf("[frame] shown #%u\n", (unsigned)frameCount);
     }
   }
@@ -1064,7 +1457,7 @@ void loop() {
     hadBleData = true;
     if (screenMode != SCREEN_HUD) {
       screenMode = SCREEN_HUD;
-      gWaitingShown = false;
+      gIdleKey = "";
     }
   }
 
@@ -1074,14 +1467,14 @@ void loop() {
       // Fall back to the waiting screen when frames stop and BLE is quiet.
       if (now - lastFrameShownMs > 10000 && !(hadBleData && sBleConnected && now - lastBleMs < 10000)) {
         screenMode = SCREEN_WAIT;
-        gWaitingShown = false;
+        gIdleKey = "";
       }
       break;
 
     case SCREEN_HUD:
       if (!sBleConnected && (lastBleMs == 0 || now - lastBleMs > 3000)) {
         screenMode = SCREEN_WAIT;
-        gWaitingShown = false;
+        gIdleKey = "";
       } else if (hudNeedsDraw && now - lastHudDrawMs >= 150) {
         drawHudToScreen();
         lastHudDrawMs = now;
@@ -1091,20 +1484,16 @@ void loop() {
 
     case SCREEN_WAIT:
     default: {
-      String l1, l2;
+      String status, hint;
       if (sBleConnected) {
-        l1 = "Bluetooth connected";
-        l2 = hadBleData ? "Waiting for GPS..." : "Open MotoNav to start";
+        status = hadBleData ? "Waiting for GPS..." : "Open MotoNav to start";
       } else if (sBleReady) {
-        l1 = HUD_DEVICE_NAME;
-        l2 = wifiLine();
+        status = "Bluetooth not connected";
+        if (wifiState == WSTATE_AP) hint = "Wi-Fi setup: FS-Mini-Nav-Setup";
       } else {
-        l1 = "Bluetooth unavailable";
-        l2 = wifiLine();
+        status = "Bluetooth unavailable";
       }
-      if (l1.length() > 24) l1 = l1.substring(0, 24);
-      if (l2.length() > 24) l2 = l2.substring(0, 24);
-      showWait(l1, l2, false);
+      drawIdleScreen(status, hint);
       break;
     }
   }

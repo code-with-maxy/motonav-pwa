@@ -22,7 +22,7 @@ const ROUTE_AHEAD = 5000;
 const ROUTE_REFRESH = 400;
 const ARRIVE = 25;
 const MAX_ROUTE_POINTS = 300;
-const MAX_ROAD_POINTS = 500;
+const MAX_ROAD_POINTS = 680;
 
 export type HudFix = {
   latitude: number;
@@ -73,9 +73,18 @@ export type HudInfo = {
 };
 
 export type HudEngineOptions = {
-  fetchRoads?: (center: LatLon, radius: number) => Promise<LatLon[][]>;
+  fetchRoads?: (center: LatLon, radius: number) => Promise<RoadWay[]>;
   now?: () => number;
 };
+
+/** A road way; `major` marks arterials (drawn thicker) vs local streets. */
+export type RoadWay = LatLon[] & { major?: boolean };
+
+/** Road-class markers inside the roads polyline. They are far off-screen so
+ *  older firmware simply clips them away, while new firmware switches line
+ *  weight: (-32767,-32767) = major, (-32767,-32766) = minor. */
+export const ROAD_MAJOR_MARKER: LocalPoint = { x: -32767, y: -32767 };
+export const ROAD_MINOR_MARKER: LocalPoint = { x: -32767, y: -32766 };
 
 function simplifyRuns(
   runs: LocalPoint[][],
@@ -88,6 +97,33 @@ function simplifyRuns(
     for (const run of runs) {
       const reduced = simplify(run, tolerance);
       if (reduced.length < 2) continue;
+      for (const point of reduced) {
+        result.push({ x: clampInt16(point.x), y: clampInt16(point.y) });
+      }
+      result.push({ x: BREAK_POINT, y: BREAK_POINT });
+    }
+    tolerance *= 1.5;
+  } while (result.length > maxPoints && tolerance < 300);
+  if (result.length > maxPoints) result.length = maxPoints;
+  return result;
+}
+
+function simplifyRoadRuns(
+  runs: Array<{ pts: LocalPoint[]; major: boolean }>,
+  maxPoints: number,
+  tolerance: number,
+): LocalPoint[] {
+  let result: LocalPoint[];
+  do {
+    result = [];
+    let prevMajor = false;  // minor is the default, so only class changes cost a marker
+    for (const run of runs) {
+      const reduced = simplify(run.pts, tolerance);
+      if (reduced.length < 2) continue;
+      if (run.major !== prevMajor) {
+        result.push(run.major ? ROAD_MAJOR_MARKER : ROAD_MINOR_MARKER);
+        prevMajor = run.major;
+      }
       for (const point of reduced) {
         result.push({ x: clampInt16(point.x), y: clampInt16(point.y) });
       }
@@ -141,9 +177,10 @@ export function turnIcon(type: string, modifier = ''): number {
   }
 }
 
-export async function fetchNearbyRoads(center: LatLon, radius = ROAD_RADIUS): Promise<LatLon[][]> {
-  const classes = 'motorway|trunk|primary|secondary|tertiary|unclassified|residential|' +
-    'motorway_link|trunk_link|primary_link|secondary_link';
+export async function fetchNearbyRoads(center: LatLon, radius = ROAD_RADIUS): Promise<RoadWay[]> {
+  const major = new Set(['motorway', 'trunk', 'primary', 'secondary', 'tertiary',
+    'motorway_link', 'trunk_link', 'primary_link', 'secondary_link', 'tertiary_link']);
+  const classes = [...major, 'unclassified', 'residential', 'service', 'living_street', 'road'].join('|');
   const query = `[out:json][timeout:10];way["highway"~"^(${classes})$"]` +
     `(around:${radius},${center.lat},${center.lon});out geom;`;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -163,9 +200,12 @@ export async function fetchNearbyRoads(center: LatLon, radius = ROAD_RADIUS): Pr
     if (!Array.isArray(data?.elements)) throw new Error('Road data service returned an invalid response.');
     return data.elements
       .filter((element: any) => Array.isArray(element?.geometry))
-      .map((element: any) => element.geometry
-        .map((point: any) => ({ lat: Number(point.lat), lon: Number(point.lon) }))
-        .filter((point: LatLon) => Number.isFinite(point.lat) && Number.isFinite(point.lon)))
+      .map((element: any) => {
+        const points: LatLon[] = element.geometry
+          .map((point: any) => ({ lat: Number(point.lat), lon: Number(point.lon) }))
+          .filter((point: LatLon) => Number.isFinite(point.lat) && Number.isFinite(point.lon));
+        return Object.assign(points, { major: major.has(String(element?.tags?.highway || '')) });
+      })
       .filter((way: LatLon[]) => way.length >= 2);
   } finally {
     if (timer) clearTimeout(timer);
@@ -176,7 +216,7 @@ export class HudEngine {
   readonly link: HudLink;
   onInfo: ((info: HudInfo) => void) | null = null;
 
-  private readonly fetchRoads: (center: LatLon, radius: number) => Promise<LatLon[][]>;
+  private readonly fetchRoads: (center: LatLon, radius: number) => Promise<RoadWay[]>;
   private readonly now: () => number;
 
   private info: HudInfo = {};
@@ -480,14 +520,15 @@ export class HudEngine {
     try {
       const anchor = { ...position };
       const ways = await this.fetchRoads(anchor, ROAD_RADIUS);
-      const runs: LocalPoint[][] = [];
+      const runs: Array<{ pts: LocalPoint[]; major: boolean }> = [];
       for (const way of ways) {
-        runs.push(...splitRoadsAtRadius(
+        const major = way.major === true;
+        for (const pts of splitRoadsAtRadius(
           way.map((point) => toLocal(anchor, point)),
           ROAD_RADIUS * 1.5,
-        ));
+        )) runs.push({ pts, major });
       }
-      const points = simplifyRuns(runs, MAX_ROAD_POINTS, 3);
+      const points = simplifyRoadRuns(runs, MAX_ROAD_POINTS, 2.0);
       if (this.link.write(
         UUID.roads,
         chunkPolyline(anchor, points, this.link.payloadSize),

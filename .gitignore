@@ -44,3 +44,6 @@ Thumbs.db
 # ESP32 build artifacts
 /esp32-firmware/.pio/
 /esp32-firmware/.vscode/
+/ipa-download*/
+__pycache__/
+*.pyc
