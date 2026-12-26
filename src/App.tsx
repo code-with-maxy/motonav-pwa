@@ -6,6 +6,7 @@ import {
   fmtDist, fmtDur, arrivalTime, hav, bearingDeg, shortestLerp, lev, normQ, fuzzyFilter,
   searchPlacesP, reverseLabel, poiSearch, fetchRoutes, buildRouteData, svgUseStr, POI_DEFS,
 } from './lib';
+import { HudBleController, bleAvailable, type HudBlePhase, type HudBleStatus } from './ble/transport';
 
 /* ---------- SVG sprite (stroke icons, currentColor) ---------- */
 function Sprite() {
@@ -69,6 +70,8 @@ export default function App() {
   const [pinMode, setPinMode] = useState(false);
   const [esp32On, setEsp32On] = useState<boolean>(() => { try { return localStorage.getItem('fsnav-esp32-on') === '1'; } catch { return false; } });
   const [esp32Host, setEsp32Host] = useState<string>(() => { try { return localStorage.getItem('fsnav-esp32-host') || 'esp32-nav.local'; } catch { return 'esp32-nav.local'; } });
+  const [bleOn, setBleOn] = useState<boolean>(() => { try { return localStorage.getItem('fsnav-ble-on') === '1'; } catch { return false; } });
+  const [bleStatus, setBleStatus] = useState<HudBleStatus>({ phase: 'off', message: '' });
   const [customStart, setCustomStart] = useState(false);
   const customStartRef = useRef(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -153,6 +156,57 @@ export default function App() {
     clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(() => setToastState((t) => ({ ...t, msg: '' })), ms);
   }, []);
+
+  /* ---------- BikeNav BLE HUD (Bluetooth display) ---------- */
+  const bleRef = useRef<HudBleController | null>(null);
+  const bleOnRef = useRef(bleOn);
+  bleOnRef.current = bleOn;
+  const getBle = useCallback(() => {
+    if (!bleRef.current) bleRef.current = new HudBleController();
+    return bleRef.current;
+  }, []);
+  const bleLastToastRef = useRef(0);
+
+  useEffect(() => {
+    const c = getBle();
+    c.onStatus = (status) => {
+      setBleStatus(status);
+      if (status.phase === 'error' || status.phase === 'disconnected') {
+        // The display is not reachable: fall back to Off so the next launch does not
+        // silently retry, and tell the rider what to do once.
+        setBleOn(false);
+        try { localStorage.setItem('fsnav-ble-on', '0'); } catch { /* ignore */ }
+        const now = Date.now();
+        if (now - bleLastToastRef.current > 4000) {
+          bleLastToastRef.current = now;
+          toast(status.message, 5200);
+        }
+      }
+      if (status.phase === 'off') {
+        setBleOn(false);
+        try { localStorage.setItem('fsnav-ble-on', '0'); } catch { /* ignore */ }
+      }
+    };
+    if (bleOnRef.current) {
+      if (!bleAvailable()) {
+        setBleStatus({ phase: 'error', message: 'Bluetooth is not available here. Use the MotoNav app or Chrome over HTTPS.' });
+      } else if (c.canAutoConnect) {
+        void c.connect();
+      } else {
+        setBleStatus({ phase: 'disconnected', message: 'Tap Bluetooth HUD to connect to BikeNav-HUD.' });
+      }
+    }
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && bleRef.current?.link.connected) bleRef.current.resync();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      c.onStatus = null;
+      void c.disconnect();
+      if (bleRef.current === c) bleRef.current = null;
+    };
+  }, [getBle, toast]);
 
   /* ---------- map layer helpers ---------- */
   const setLine = useCallback((id: string, coords: [number, number][] | null) => {
@@ -480,6 +534,10 @@ export default function App() {
       }
     }
     if (useHeading != null && !isNaN(useHeading)) R.current.heading = useHeading;
+    bleRef.current?.onFix({
+      latitude: lat, longitude: lon, heading: R.current.heading,
+      speed: speedMs ?? null, accuracy: accuracy ?? null,
+    });
     ensureMeMarker([dispLon, dispLat]);
     rotateMeArrow(R.current.heading);
     if (!R.current.initialCentered && !R.current.route) {
@@ -543,6 +601,9 @@ export default function App() {
     setLine('traveled', []);
     setLine('nextseg', []);
     restoreAltLines();
+    bleRef.current?.setRoute(best, R.current.to ? {
+      lat: R.current.to.lat, lon: R.current.to.lon, name: R.current.to.title || R.current.to.label || 'Destination',
+    } : null);
     setSearchCollapsed(true);
     setSheetCollapsed(true);
     document.body.classList.add('has-route');
@@ -675,6 +736,7 @@ export default function App() {
     setRouteDatas([]); setPrimaryIdx(0); setNavInfo(null);
     setLine('remain', []); setLine('traveled', []); setLine('nextseg', []);
     restoreAltLines();
+    bleRef.current?.clearRoute();
     setPointsLoading(true);
     setModeOpts((['bike', 'car', 'foot'] as const).map((m) => ({ mode: m, dur: null, dist: null, raw: null })));
     let a = resolveA();
@@ -1648,6 +1710,19 @@ export default function App() {
     drawerOpen ? 'drawer-open' : '',
   ].filter(Boolean).join(' ');
 
+  const bleBusy = bleStatus.phase === 'scanning' || bleStatus.phase === 'connecting';
+  const bleStateLabel = bleStatus.phase === 'connected' ? 'On' : bleBusy ? 'Connecting…' : 'Off';
+  const toggleBle = useCallback(() => {
+    const c = getBle();
+    if (c.status.phase === 'connected' || c.status.phase === 'scanning' || c.status.phase === 'connecting') {
+      void c.disconnect();
+      return;
+    }
+    setBleOn(true);
+    try { localStorage.setItem('fsnav-ble-on', '1'); } catch { /* ignore */ }
+    void c.connect();
+  }, [getBle]);
+
   const suggBox = (which: 'from' | 'to', sugg: SuggState, ref: React.RefObject<HTMLDivElement>) => {
     if (!sugg.open) return null;
     return (
@@ -1803,6 +1878,16 @@ export default function App() {
         >
           <Icon n="ar" /><span>Send map to ESP32</span><span className="drawerState">{esp32On ? 'On' : 'Off'}</span>
         </button>
+        <div className="drawerLabel">Bluetooth HUD</div>
+        <button
+          className="drawerRow" type="button" aria-pressed={bleOn || bleBusy}
+          onClick={toggleBle}
+        >
+          <Icon n="ar" /><span>BikeNav-HUD display</span><span className="drawerState">{bleStateLabel}</span>
+        </button>
+        <div className="drawerHint" role="status" aria-live="polite">
+          {bleStatus.message || 'Pairs directly with the ESP32 display over Bluetooth LE — no Wi-Fi needed.'}
+        </div>
         <div className="drawerFoot">Map data © OpenStreetMap contributors · CARTO · Esri</div>
       </aside>
 

@@ -1,0 +1,68 @@
+# Unsigned iOS build for FS Mini Nav (Capacitor) on GitHub's macOS runners.
+# No Mac and no Apple Developer account required:
+#   1. This workflow compiles the iOS app without code signing and packages an
+#      unsigned .ipa as a downloadable artifact.
+#   2. On a Windows PC, Sideloadly/AltStore signs it with your normal (free)
+#      Apple ID and installs it on the iPhone (re-sign required every 7 days
+#      with a free Apple ID).
+name: iOS unsigned build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'ios/**'
+      - 'capacitor.config.ts'
+      - 'package.json'
+      - '.github/workflows/ios.yml'
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install npm deps
+        run: npm ci
+
+      - name: Build web assets + sync iOS project
+        run: |
+          npm run build
+          npx cap sync ios
+
+      - name: CocoaPods install
+        run: |
+          cd ios/App
+          pod install
+
+      - name: Compile unsigned app
+        run: |
+          cd ios/App
+          xcodebuild -workspace App.xcworkspace -scheme App \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          cd ios/App/build/Build/Products/Release-iphoneos
+          mkdir -p Payload
+          cp -R App.app Payload/
+          zip -qry "$GITHUB_WORKSPACE/FS-Mini-Nav-unsigned.ipa" Payload
+          ls -lh "$GITHUB_WORKSPACE/FS-Mini-Nav-unsigned.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FS-Mini-Nav-unsigned-ipa
+          path: FS-Mini-Nav-unsigned.ipa
+          if-no-files-found: error

@@ -23,6 +23,19 @@ yarn-error.log*
 .DS_Store
 Thumbs.db
 
+# native build outputs (Capacitor)
+/android/.gradle
+/android/build
+/android/app/build
+/android/local.properties
+/android/capacitor-cordova-android-plugins/build
+/ios/App/Pods
+/ios/App/App/public
+/ios/App/build
+/ios/DerivedData
+*.apk
+*.ipa
+
 # editors
 .vscode/*
 !.vscode/extensions.json
