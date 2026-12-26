@@ -130,7 +130,7 @@ export default function App() {
     myLoc: null as { lon: number; lat: number } | null,
     from: null as PlacePoint | null, to: null as PlacePoint | null,
     heading: 0, speedMs: 0, snappedIdx: 0, nextDist: 300, lastPos: null as any,
-    wrongSince: 0, rerouteAt: 0, poiCenter: null as any, poiAt: 0, poiLoading: false,
+    wrongSince: 0, rerouteAt: 0, offSince: 0, poiCenter: null as any, poiAt: 0, poiLoading: false,
     watchId: null as any, wakeLock: null as any, vibIdx: -1, arrivedFlag: false,
     poiMarkers: [] as any[], dropMarker: null as any,
     markers: { a: null, b: null, me: null, meInner: null, turn: null, turnEl: null },
@@ -444,13 +444,24 @@ export default function App() {
       void notifyTurn(nxt.text, toGo > 0 ? `${fmtDist(toGo)} ahead` : nxt.text);
     }
     const isArrive = idx === route.steps.length - 1 && nxt.type === 'arrive';
-    if (isArrive && remainingTotal < 30) {
-      setNavInfo({ dist: 'Arriving', instr: nxt.text, key: nxt.key, rot: nxt.rot, type: nxt.type, mod: nxt.mod, arrived: true });
+    // Finish near the destination pin as well: GPS drift or stopping at the gate
+    // a few metres short of the pin must not leave the ride stuck on
+    // "Keep left · 70 m left" forever.
+    const destPt = R.current.to;
+    const dDest = destPt ? hav(lon, lat, destPt.lon, destPt.lat) : Infinity;
+    const arrivedNow = (isArrive && remainingTotal < 30) ||
+      (dDest < 35) ||
+      (dDest < 75 && remainingTotal < 120);
+    if (arrivedNow) {
+      setNavInfo({ dist: 'Arrived', instr: 'Ride complete', key: 'check', rot: 0, type: 'arrive', mod: '', arrived: true });
       if (!R.current.arrivedFlag) {
         R.current.arrivedFlag = true;
-        toast('Arrived!');
+        toast('🏁 You have arrived — ride complete');
         if (navigator.vibrate) navigator.vibrate([150, 80, 150, 80, 250]);
         stopDemoRef.current?.();
+        // Let the completion be visible for a moment, then leave navigation
+        // automatically instead of waiting for a manual Stop tap.
+        setTimeout(() => { if (R.current.arrivedFlag) endNavRef.current?.(); }, 4000);
       }
     } else {
       R.current.arrivedFlag = false;
@@ -558,8 +569,18 @@ export default function App() {
       } else {
         R.current.wrongSince = 0;
       }
-      if (snapped && snapped.off > 85 && !R.current.demo && R.current.to && speedOk && (speedMs as number) > 2) {
-        rerouteNow('off route');
+      if (snapped && !R.current.demo && R.current.to) {
+        // Off-route: a hard offset re-routes at once; a parallel road (taking a
+        // service road beside a highway) drifts 30 m+ from the line, so give it
+        // a few seconds of sustained offset while moving before re-routing.
+        if (snapped.off > 85 && speedOk && (speedMs as number) > 2) {
+          rerouteNow('off route');
+        } else if (snapped.off > 30 && speedOk && (speedMs as number) > 2) {
+          if (!R.current.offSince) R.current.offSince = Date.now();
+          else if (Date.now() - R.current.offSince > 6000) { rerouteNow('off route'); R.current.offSince = 0; }
+        } else {
+          R.current.offSince = 0;
+        }
       }
       if (R.current.poiMode === 'near' && R.current.poiCenter
         && Object.values(R.current.poiCats).some(Boolean)
@@ -578,6 +599,7 @@ export default function App() {
   const demoRef = useRef(demo);
   demoRef.current = demo;
   const stopDemoRef = useRef<(() => void) | null>(null);
+  const endNavRef = useRef<(() => void) | null>(null);
   const apiRef = useRef<any>({});
 
   /* ---------- route display ---------- */
@@ -593,6 +615,7 @@ export default function App() {
     R.current.snappedIdx = 0;
     R.current.vibIdx = -1;
     R.current.arrivedFlag = false;
+    R.current.offSince = 0;
     setRouteDatas(datas);
     setPrimaryIdx(pick);
     setProgressIdx(-1);
@@ -1117,6 +1140,7 @@ export default function App() {
     mapRef.current?.easeTo({ pitch: 0, bearing: 0, padding: { top: 0, bottom: 0, left: 0, right: 0 }, duration: 800 });
     setTimeout(() => apiRef.current.updatePoiTop?.(), 80);
   }, [setLine, setTurnMarker, stopDemo]);
+  endNavRef.current = setNavFalse;
 
   function setArFalse() {
     R.current.ar = false;
