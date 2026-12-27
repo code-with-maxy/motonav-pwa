@@ -1,5 +1,6 @@
 // MotoNav turn alerts for notification-mirroring watches (Fastrack FS1 etc).
-// Plain text only: budget watches render emoji arrows as boxes (verified
+// Plain ASCII only (incl. <- / -> direction arrows): budget watches
+// render emoji/unicode arrows as boxes (verified
 // on Shiva's Fastrack FS1, 2026-12-27). Max 2 alerts per maneuver.
 
 export type TurnAlertInput = {
@@ -16,13 +17,13 @@ export type TurnAlert = { title: string; body: string; kind: 'far' | 'near' };
 
 function shortLabel(type: string, mod: string, text: string): string {
   if (type === 'arrive') return 'ARRIVED';
-  if (mod === 'uturn') return 'U-TURN';
-  if (mod === 'left') return 'LEFT';
-  if (mod === 'right') return 'RIGHT';
-  if (mod === 'slight left') return 'KEEP LEFT';
-  if (mod === 'slight right') return 'KEEP RIGHT';
-  if (mod === 'sharp left') return 'SHARP LEFT';
-  if (mod === 'sharp right') return 'SHARP RIGHT';
+  if (mod === 'uturn') return '<- U-TURN';
+  if (mod === 'left') return '<- LEFT';
+  if (mod === 'right') return 'RIGHT ->';
+  if (mod === 'slight left') return '<- KEEP LEFT';
+  if (mod === 'slight right') return 'KEEP RIGHT ->';
+  if (mod === 'sharp left') return '<< SHARP LEFT';
+  if (mod === 'sharp right') return 'SHARP RIGHT >>';
   if (type === 'roundabout' || type === 'rotary') return 'ROUNDABOUT';
   if (type === 'merge') return 'MERGE';
   if (type === 'fork') return 'FORK';
