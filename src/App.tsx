@@ -6,6 +6,7 @@ import {
   fmtDist, fmtDur, arrivalTime, hav, bearingDeg, shortestLerp, lev, normQ, fuzzyFilter,
   searchPlacesP, reverseLabel, poiSearch, fetchRoutes, buildRouteData, svgUseStr, POI_DEFS,
 } from './lib';
+import { TurnAlertEngine } from './turnAlerts';
 import { HudBleController, bleAvailable, type HudBlePhase, type HudBleStatus } from './ble/transport';
 
 /* ---------- SVG sprite (stroke icons, currentColor) ---------- */
@@ -439,9 +440,21 @@ export default function App() {
     else setTurnMarker(null);
 
     setProgressIdx((prev) => (prev === idx ? prev : idx));
-    if (R.current._notifyIdx !== idx) {
-      R.current._notifyIdx = idx;
-      void notifyTurn(nxt.text, toGo > 0 ? `${fmtDist(toGo)} ahead` : nxt.text);
+    // Watch turn alerts: max 2 per maneuver (far + near), plain text only.
+    // Engine lives on R so it survives re-renders; reset on reroute/nav start
+    // by clearing R.current._turnAlerts (see README in turn-alerts patch).
+    if (R.current.nav) {
+      if (!R.current._turnAlerts) R.current._turnAlerts = new TurnAlertEngine();
+      const alert = R.current._turnAlerts.update({
+        stepIndex: idx,
+        type: nxt.type,
+        mod: nxt.mod,
+        text: nxt.text,
+        distanceToTurnM: toGo,
+        speedKmh: (R.current.speedMs || 0) * 3.6,
+        prevStepGapM: idx > 0 ? nxt.cum - route.steps[idx - 1].cum : undefined,
+      });
+      if (alert) void notifyTurn(alert.title, alert.body);
     }
     const isArrive = idx === route.steps.length - 1 && nxt.type === 'arrive';
     // Finish near the destination pin as well: GPS drift or stopping at the gate
@@ -1099,6 +1112,7 @@ export default function App() {
   /* ---------- navigation on/off ---------- */
   const setNavTrue = useCallback(() => {
     R.current.nav = true;
+    R.current._turnAlerts = null; // fresh alert dedupe for this ride
     setNav(true);
     startGps();
     R.current.accWarned = false;
